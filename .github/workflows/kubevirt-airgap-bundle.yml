@@ -61,7 +61,6 @@ jobs:
           quay.io/kubevirt/libguestfs-tools:${COMPONENT_VERSION}
           quay.io/kubevirt/virt-exportproxy:${COMPONENT_VERSION}
           quay.io/kubevirt/virt-exportserver:${COMPONENT_VERSION}
-          quay.io/kubevirt/virt-pr-helper:${COMPONENT_VERSION}
           EOF
 
           # Merge image-like references from the release manifests without failing if a manifest
