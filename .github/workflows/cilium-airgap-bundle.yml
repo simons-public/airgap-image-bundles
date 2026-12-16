@@ -168,8 +168,11 @@ jobs:
         run: |
           set -euo pipefail
           archive="cilium-${CILIUM_VERSION}-linux-${TARGET_ARCH}-images.tar.gz"
-          tar -tzf "$archive" | grep -qx 'images/SHA256SUMS'
-          tar -tzf "$archive" | grep -q '^images/.*\.tar$'
+          # Do not pipe tar to grep -q under pipefail: grep exits early after a
+          # match, which gives tar SIGPIPE and makes a healthy archive look failed.
+          tar -tzf "$archive" > bundle/archive-contents.txt
+          grep -qx 'images/SHA256SUMS' bundle/archive-contents.txt
+          grep -Eq '^images/.*\.tar$' bundle/archive-contents.txt
           test -s bundle/cilium-rendered.yaml
           test -s bundle/values-airgap.yaml
           test -s bundle/images.txt
