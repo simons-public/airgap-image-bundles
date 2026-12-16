@@ -11,9 +11,6 @@ on:
         options:
           - amd64
           - arm64
-  push:
-    paths:
-      - .github/workflows/cilium-airgap-bundle.yml
 
 permissions:
   contents: read
@@ -38,7 +35,7 @@ jobs:
         run: |
           set -euo pipefail
           workdir="${RUNNER_TEMP}/tools"
-          mkdir -p "$workdir"
+          mkdir -p "$workdir" "$HOME/.local/bin"
 
           curl --fail --location --show-error --silent \
             "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz" \
