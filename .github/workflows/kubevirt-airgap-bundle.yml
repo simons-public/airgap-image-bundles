@@ -50,11 +50,31 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # Retain registry-qualified scalar references, including references outside Pod specs.
-          yq -N -r '.. | select(type == "!!str")' bundle/kubevirt-all.yaml \
-            | grep -E '^(quay\.io|docker\.io|registry\.k8s\.io|ghcr\.io)/[^[:space:]]+$' \
-            | sort -u | tee bundle/images.txt
-          test -s bundle/images.txt
+          # The KubeVirt operator creates its control-plane and VM runtime Pods after the
+          # KubeVirt CR is applied, so include the release-matched baseline image set explicitly.
+          cat > bundle/kubevirt-runtime-images.txt <<EOF
+          quay.io/kubevirt/virt-operator:${COMPONENT_VERSION}
+          quay.io/kubevirt/virt-api:${COMPONENT_VERSION}
+          quay.io/kubevirt/virt-controller:${COMPONENT_VERSION}
+          quay.io/kubevirt/virt-handler:${COMPONENT_VERSION}
+          quay.io/kubevirt/virt-launcher:${COMPONENT_VERSION}
+          quay.io/kubevirt/libguestfs-tools:${COMPONENT_VERSION}
+          quay.io/kubevirt/virt-exportproxy:${COMPONENT_VERSION}
+          quay.io/kubevirt/virt-exportserver:${COMPONENT_VERSION}
+          quay.io/kubevirt/virt-pr-helper:${COMPONENT_VERSION}
+          EOF
+
+          # Merge image-like references from the release manifests without failing if a manifest
+          # contains no additional reference.
+          {
+            cat bundle/kubevirt-runtime-images.txt
+            grep -Eho '(quay\.io|docker\.io|registry\.k8s\.io|ghcr\.io)/[[:alnum:]_.:/@+-]+' bundle/kubevirt-*.yaml || true
+          } | sort -u | tee bundle/images.txt
+
+          if ! test -s bundle/images.txt; then
+            echo 'No KubeVirt image references were found.' >&2
+            exit 1
+          fi
           if grep -qvxE '(quay\.io|docker\.io|registry\.k8s\.io|ghcr\.io)/[^[:space:]]+' bundle/images.txt; then
             echo 'images.txt contains an invalid image reference:' >&2
             grep -nvxE '(quay\.io|docker\.io|registry\.k8s\.io|ghcr\.io)/[^[:space:]]+' bundle/images.txt >&2
@@ -113,6 +133,7 @@ jobs:
 
             bundle/kubevirt-all.yaml
             bundle/images.txt
+            bundle/kubevirt-runtime-images.txt
             bundle/README.txt
           if-no-files-found: error
           retention-days: 30
