@@ -1,0 +1,118 @@
+name: Build CDI air-gap bundle
+
+on:
+  workflow_dispatch:
+    inputs:
+      architecture:
+        description: Target Linux architecture for image archives
+        required: true
+        default: amd64
+        type: choice
+        options: [amd64, arm64]
+
+permissions:
+  contents: read
+
+env:
+  COMPONENT_VERSION: "v1.67.0"
+  YQ_VERSION: "v4.45.1"
+  CRANE_VERSION: "v0.20.3"
+
+jobs:
+  bundle:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install pinned yq and crane
+        shell: bash
+        run: |
+          set -euo pipefail
+          workdir="${RUNNER_TEMP}/tools"
+          mkdir -p "$workdir" "$HOME/.local/bin"
+          curl --fail --location --show-error --silent "https://github.com/mikefarah/yq/releases/download/${YQ_VERSION}/yq_linux_amd64" -o "$HOME/.local/bin/yq"
+          chmod 0755 "$HOME/.local/bin/yq"
+          curl --fail --location --show-error --silent "https://github.com/google/go-containerregistry/releases/download/${CRANE_VERSION}/go-containerregistry_Linux_x86_64.tar.gz" -o "$workdir/crane.tar.gz"
+          tar -xzf "$workdir/crane.tar.gz" -C "$workdir"
+          install -m 0755 "$workdir/crane" "$HOME/.local/bin/crane"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Download release-pinned manifests
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p bundle/images
+          base="https://github.com/kubevirt/containerized-data-importer/releases/download/${COMPONENT_VERSION}"
+          curl --fail --location --show-error --silent "$base/cdi-operator.yaml" -o bundle/cdi-operator.yaml
+          curl --fail --location --show-error --silent "$base/cdi-cr.yaml" -o bundle/cdi-cr.yaml
+
+          cat bundle/cdi-operator.yaml bundle/cdi-cr.yaml > bundle/cdi-all.yaml
+
+      - name: Extract image bill of materials
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Retain registry-qualified scalar references, including references outside Pod specs.
+          yq -N -r '.. | select(type == "!!str")' bundle/cdi-all.yaml \
+            | grep -E '^(quay\.io|docker\.io|registry\.k8s\.io|ghcr\.io)/[^[:space:]]+$' \
+            | sort -u | tee bundle/images.txt
+          test -s bundle/images.txt
+          if grep -qvxE '(quay\.io|docker\.io|registry\.k8s\.io|ghcr\.io)/[^[:space:]]+' bundle/images.txt; then
+            echo 'images.txt contains an invalid image reference:' >&2
+            grep -nvxE '(quay\.io|docker\.io|registry\.k8s\.io|ghcr\.io)/[^[:space:]]+' bundle/images.txt >&2
+            exit 1
+          fi
+          printf 'CDI version: %s\nTarget architecture: %s\n' "$COMPONENT_VERSION" '${{ inputs.architecture }}' > bundle/README.txt
+          printf '%s\n' 'This bundle excludes CDI source images and VM disks referenced by DataVolumes; mirror those workload-specific images separately.' >> bundle/README.txt
+          printf '\nManifest image references:\n' >> bundle/README.txt
+          cat bundle/images.txt >> bundle/README.txt
+
+      - name: Pull images into portable Docker archives
+        shell: bash
+        env:
+          TARGET_ARCH: ${{ inputs.architecture }}
+        run: |
+          set -euo pipefail
+          while IFS= read -r image; do
+            safe_name="$(printf '%s' "$image" | sed 's#[/:@]#_#g')"
+            echo "Pulling ${image} for linux/${TARGET_ARCH}"
+            crane pull --platform="linux/${TARGET_ARCH}" "$image" "bundle/images/${safe_name}.tar"
+          done < bundle/images.txt
+          sha256sum bundle/images/*.tar > bundle/images/SHA256SUMS
+          tar -C bundle -czf "cdi-${COMPONENT_VERSION}-linux-${TARGET_ARCH}-images.tar.gz" images
+          sha256sum "cdi-${COMPONENT_VERSION}-linux-${TARGET_ARCH}-images.tar.gz" > "cdi-${COMPONENT_VERSION}-linux-${TARGET_ARCH}-images.tar.gz.sha256"
+
+      - name: Verify archive and manifests
+        shell: bash
+        env:
+          TARGET_ARCH: ${{ inputs.architecture }}
+        run: |
+          set -euo pipefail
+          archive="cdi-${COMPONENT_VERSION}-linux-${TARGET_ARCH}-images.tar.gz"
+          tar -tzf "$archive" > bundle/archive-contents.txt
+          grep -qx 'images/SHA256SUMS' bundle/archive-contents.txt
+          grep -Eq '^images/.*\.tar$' bundle/archive-contents.txt
+          test -s bundle/cdi-all.yaml
+          test -s bundle/images.txt
+
+      - name: Upload image bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cdi-${{ env.COMPONENT_VERSION }}-linux-${{ inputs.architecture }}-images
+          path: |
+            cdi-${{ env.COMPONENT_VERSION }}-linux-${{ inputs.architecture }}-images.tar.gz
+            cdi-${{ env.COMPONENT_VERSION }}-linux-${{ inputs.architecture }}-images.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload release-manifest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cdi-${{ env.COMPONENT_VERSION }}-manifests
+          path: |
+            bundle/cdi-operator.yaml
+            bundle/cdi-cr.yaml
+
+            bundle/cdi-all.yaml
+            bundle/images.txt
+            bundle/README.txt
+          if-no-files-found: error
+          retention-days: 30
