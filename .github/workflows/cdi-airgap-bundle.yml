@@ -50,11 +50,29 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # Retain registry-qualified scalar references, including references outside Pod specs.
-          yq -N -r '.. | select(type == "!!str")' bundle/cdi-all.yaml \
-            | grep -E '^(quay\.io|docker\.io|registry\.k8s\.io|ghcr\.io)/[^[:space:]]+$' \
-            | sort -u | tee bundle/images.txt
-          test -s bundle/images.txt
+          # CDI creates most runtime Pods after the CDI CR is applied. Include its release-matched
+          # component images explicitly, then merge any additional image references found in manifests.
+          cat > bundle/cdi-runtime-images.txt <<EOF
+          quay.io/kubevirt/cdi-operator:${COMPONENT_VERSION}
+          quay.io/kubevirt/cdi-apiserver:${COMPONENT_VERSION}
+          quay.io/kubevirt/cdi-controller:${COMPONENT_VERSION}
+          quay.io/kubevirt/cdi-importer:${COMPONENT_VERSION}
+          quay.io/kubevirt/cdi-cloner:${COMPONENT_VERSION}
+          quay.io/kubevirt/cdi-uploadproxy:${COMPONENT_VERSION}
+          quay.io/kubevirt/cdi-uploadserver:${COMPONENT_VERSION}
+          EOF
+
+          # Extract image-like references directly from raw manifests. Do not make the extraction
+          # pipeline itself fatal when a particular manifest contains no additional image reference.
+          {
+            cat bundle/cdi-runtime-images.txt
+            grep -Eho '(quay\.io|docker\.io|registry\.k8s\.io|ghcr\.io)/[[:alnum:]_.:/@+-]+' bundle/cdi-*.yaml || true
+          } | sort -u | tee bundle/images.txt
+
+          if ! test -s bundle/images.txt; then
+            echo 'No CDI image references were found.' >&2
+            exit 1
+          fi
           if grep -qvxE '(quay\.io|docker\.io|registry\.k8s\.io|ghcr\.io)/[^[:space:]]+' bundle/images.txt; then
             echo 'images.txt contains an invalid image reference:' >&2
             grep -nvxE '(quay\.io|docker\.io|registry\.k8s\.io|ghcr\.io)/[^[:space:]]+' bundle/images.txt >&2
@@ -113,6 +131,7 @@ jobs:
 
             bundle/cdi-all.yaml
             bundle/images.txt
+            bundle/cdi-runtime-images.txt
             bundle/README.txt
           if-no-files-found: error
           retention-days: 30
