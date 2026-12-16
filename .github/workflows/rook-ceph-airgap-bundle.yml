@@ -16,6 +16,7 @@ permissions:
 env:
   # Current stable Rook release at workflow creation. Chart versions include the v prefix.
   ROOK_VERSION: "v1.21.3"
+  CSI_DRIVERS_CHART_VERSION: "1.0.4"
   HELM_VERSION: "v3.17.3"
   YQ_VERSION: "v4.45.1"
   CRANE_VERSION: "v0.20.3"
@@ -49,12 +50,18 @@ jobs:
           set -euo pipefail
           mkdir -p bundle/charts bundle/images
           helm repo add rook-release https://charts.rook.io/release
+          helm repo add ceph-csi-operator https://ceph.github.io/ceph-csi-operator/
           helm repo update
           helm pull rook-release/rook-ceph --version "$ROOK_VERSION" --destination bundle/charts
           helm pull rook-release/rook-ceph-cluster --version "$ROOK_VERSION" --destination bundle/charts
+          helm pull ceph-csi-operator/ceph-csi-drivers --version "$CSI_DRIVERS_CHART_VERSION" --destination bundle/charts
+          curl --fail --location --show-error --silent \
+            "https://raw.githubusercontent.com/rook/rook/${ROOK_VERSION}/deploy/charts/ceph-csi-drivers/values.yaml" \
+            -o bundle/ceph-csi-drivers-values.yaml
           operator_chart="$(find bundle/charts -maxdepth 1 -name 'rook-ceph-*.tgz' ! -name 'rook-ceph-cluster-*.tgz' -print -quit)"
           cluster_chart="$(find bundle/charts -maxdepth 1 -name 'rook-ceph-cluster-*.tgz' -print -quit)"
-          test -n "$operator_chart" && test -n "$cluster_chart"
+          csi_drivers_chart="$(find bundle/charts -maxdepth 1 -name 'ceph-csi-drivers-*.tgz' -print -quit)"
+          test -n "$operator_chart" && test -n "$cluster_chart" && test -n "$csi_drivers_chart"
 
           # Image discovery only. Set your approved Ceph version, OSD devices, dataDirHostPath,
           # resource limits, and monitoring/RGW settings in a separate deployment values file.
@@ -68,8 +75,10 @@ jobs:
             -f bundle/values-airgap.yaml > bundle/rook-ceph-operator-rendered.yaml
           helm template rook-ceph-cluster "$cluster_chart" --namespace rook-ceph --include-crds \
             --set operatorNamespace=rook-ceph > bundle/rook-ceph-cluster-rendered.yaml
+          helm template ceph-csi-drivers "$csi_drivers_chart" --namespace rook-ceph --include-crds \
+            -f bundle/ceph-csi-drivers-values.yaml > bundle/ceph-csi-drivers-rendered.yaml
           cat bundle/rook-ceph-operator-rendered.yaml bundle/rook-ceph-cluster-rendered.yaml \
-            > bundle/rook-ceph-all-rendered.yaml
+            bundle/ceph-csi-drivers-rendered.yaml > bundle/rook-ceph-all-rendered.yaml
 
       - name: Extract rendered image bill of materials
         shell: bash
@@ -88,9 +97,9 @@ jobs:
           printf 'Rook version: %s\nTarget architecture: %s\n' "$ROOK_VERSION" "${{ inputs.architecture }}" > bundle/README.txt
           cat >> bundle/README.txt <<'EOF'
 
-This bundle covers images in the rendered rook-ceph operator and rook-ceph-cluster charts.
-Rook v1.21 also uses a separate Ceph-CSI Drivers chart for CSI provisioning/mounting. Build
-that image bundle from the exact Ceph-CSI Driver chart/version and values approved for deployment.
+This bundle covers the rendered rook-ceph operator, rook-ceph-cluster, and Ceph-CSI Drivers charts.
+The Ceph-CSI Drivers values file was obtained from the matching Rook release. Review every
+Ceph version, OSD-device, host-path, RBAC, resource, monitoring, and CSI setting before deployment.
 EOF
           printf '\nRendered image references:\n' >> bundle/README.txt
           cat bundle/images.txt >> bundle/README.txt
@@ -121,6 +130,8 @@ EOF
           grep -qx 'images/SHA256SUMS' bundle/archive-contents.txt
           grep -Eq '^images/.*\.tar$' bundle/archive-contents.txt
           test -s bundle/rook-ceph-all-rendered.yaml
+          test -s bundle/ceph-csi-drivers-rendered.yaml
+          test -s bundle/ceph-csi-drivers-values.yaml
           test -s bundle/images.txt
 
       - name: Upload image bundle artifact
@@ -141,7 +152,9 @@ EOF
             bundle/rook-ceph-operator-rendered.yaml
             bundle/rook-ceph-cluster-rendered.yaml
             bundle/rook-ceph-all-rendered.yaml
+            bundle/ceph-csi-drivers-rendered.yaml
             bundle/values-airgap.yaml
+            bundle/ceph-csi-drivers-values.yaml
             bundle/images.txt
             bundle/README.txt
             bundle/charts/*.tgz
