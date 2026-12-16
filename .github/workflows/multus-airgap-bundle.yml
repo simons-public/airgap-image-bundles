@@ -1,0 +1,176 @@
+name: Build Multus air-gap bundle
+
+on:
+  workflow_dispatch:
+    inputs:
+      architecture:
+        description: Target Linux architecture for the image archives
+        required: true
+        default: amd64
+        type: choice
+        options: [amd64, arm64]
+
+permissions:
+  contents: read
+
+env:
+  # Current K3s-documented RKE2 Multus chart version. Keep CRD and Multus chart versions equal.
+  MULTUS_CHART_VERSION: "4.3.204"
+  HELM_VERSION: "v3.17.3"
+  YQ_VERSION: "v4.45.1"
+  CRANE_VERSION: "v0.20.3"
+
+jobs:
+  bundle:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install pinned Helm, yq, and crane
+        shell: bash
+        run: |
+          set -euo pipefail
+          workdir="${RUNNER_TEMP}/tools"
+          mkdir -p "$workdir" "$HOME/.local/bin"
+
+          curl --fail --location --show-error --silent \
+            "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz" \
+            -o "$workdir/helm.tar.gz"
+          tar -xzf "$workdir/helm.tar.gz" -C "$workdir"
+          install -m 0755 "$workdir/linux-amd64/helm" "$HOME/.local/bin/helm"
+
+          curl --fail --location --show-error --silent \
+            "https://github.com/mikefarah/yq/releases/download/${YQ_VERSION}/yq_linux_amd64" \
+            -o "$HOME/.local/bin/yq"
+          chmod 0755 "$HOME/.local/bin/yq"
+
+          curl --fail --location --show-error --silent \
+            "https://github.com/google/go-containerregistry/releases/download/${CRANE_VERSION}/go-containerregistry_Linux_x86_64.tar.gz" \
+            -o "$workdir/crane.tar.gz"
+          tar -xzf "$workdir/crane.tar.gz" -C "$workdir"
+          install -m 0755 "$workdir/crane" "$HOME/.local/bin/crane"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Download and render K3s-compatible Multus charts
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p bundle/charts bundle/images
+          helm repo add rke2-charts https://rke2-charts.rancher.io
+          helm repo update
+
+          helm pull rke2-charts/rke2-multus-crd \
+            --version "$MULTUS_CHART_VERSION" \
+            --destination bundle/charts
+          helm pull rke2-charts/rke2-multus \
+            --version "$MULTUS_CHART_VERSION" \
+            --destination bundle/charts
+
+          # K3s 1.37 CNI locations. Do not use the older versioned bin path.
+          cat > bundle/values-k3s.yaml <<'EOF'
+          multusAutoconfigDir: /var/lib/rancher/k3s/agent/etc/cni/net.d
+          config:
+            cni_conf:
+              confDir: /var/lib/rancher/k3s/agent/etc/cni/net.d
+            cni_bin:
+              binDir: /var/lib/rancher/k3s/data/cni
+          EOF
+
+          helm template multus-crd \
+            "bundle/charts/rke2-multus-crd-${MULTUS_CHART_VERSION}.tgz" \
+            --namespace kube-system \
+            --include-crds \
+            > bundle/multus-crd-rendered.yaml
+
+          helm template multus \
+            "bundle/charts/rke2-multus-${MULTUS_CHART_VERSION}.tgz" \
+            --namespace kube-system \
+            --include-crds \
+            -f bundle/values-k3s.yaml \
+            > bundle/multus-rendered.yaml
+
+          cat bundle/multus-crd-rendered.yaml bundle/multus-rendered.yaml \
+            > bundle/multus-all-rendered.yaml
+
+      - name: Extract the image bill of materials
+        shell: bash
+        run: |
+          set -euo pipefail
+          # -N suppresses document separators; the grep only admits image references.
+          yq -N -r '.. | select(type == "!!map" and has("image")) | .image | select(type == "!!str")' \
+            bundle/multus-all-rendered.yaml \
+            | grep -E '^[^[:space:]]+/[^[:space:]]+$' \
+            | sort -u \
+            | tee bundle/images.txt
+
+          test -s bundle/images.txt
+          if grep -qvxE '[^[:space:]]+/[^[:space:]]+' bundle/images.txt; then
+            echo "images.txt contains an invalid image reference:" >&2
+            grep -nvxE '[^[:space:]]+/[^[:space:]]+' bundle/images.txt >&2
+            exit 1
+          fi
+
+          printf 'Multus chart version: %s\nTarget architecture: %s\n' \
+            "$MULTUS_CHART_VERSION" "${{ inputs.architecture }}" \
+            > bundle/README.txt
+          printf '\nRendered image references:\n' >> bundle/README.txt
+          cat bundle/images.txt >> bundle/README.txt
+
+      - name: Pull every rendered image into a portable Docker archive
+        shell: bash
+        env:
+          TARGET_ARCH: ${{ inputs.architecture }}
+        run: |
+          set -euo pipefail
+          while IFS= read -r image; do
+            safe_name="$(printf '%s' "$image" | sed 's#[/:@]#_#g')"
+            echo "Pulling ${image} for linux/${TARGET_ARCH}"
+            crane pull --platform="linux/${TARGET_ARCH}" \
+              "$image" "bundle/images/${safe_name}.tar"
+          done < bundle/images.txt
+
+          sha256sum bundle/images/*.tar > bundle/images/SHA256SUMS
+          tar -C bundle -czf "multus-${MULTUS_CHART_VERSION}-linux-${TARGET_ARCH}-images.tar.gz" images
+          sha256sum "multus-${MULTUS_CHART_VERSION}-linux-${TARGET_ARCH}-images.tar.gz" \
+            > "multus-${MULTUS_CHART_VERSION}-linux-${TARGET_ARCH}-images.tar.gz.sha256"
+
+      - name: Verify archive and manifest contents
+        shell: bash
+        env:
+          TARGET_ARCH: ${{ inputs.architecture }}
+        run: |
+          set -euo pipefail
+          archive="multus-${MULTUS_CHART_VERSION}-linux-${TARGET_ARCH}-images.tar.gz"
+          # Do not pipe tar into grep -q under pipefail; early grep exit causes SIGPIPE.
+          tar -tzf "$archive" > bundle/archive-contents.txt
+          grep -qx 'images/SHA256SUMS' bundle/archive-contents.txt
+          grep -Eq '^images/.*\.tar$' bundle/archive-contents.txt
+          test -s bundle/multus-all-rendered.yaml
+          test -s bundle/values-k3s.yaml
+          test -s bundle/images.txt
+
+      - name: Upload image bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: multus-${{ env.MULTUS_CHART_VERSION }}-linux-${{ inputs.architecture }}-images
+          path: |
+            multus-${{ env.MULTUS_CHART_VERSION }}-linux-${{ inputs.architecture }}-images.tar.gz
+            multus-${{ env.MULTUS_CHART_VERSION }}-linux-${{ inputs.architecture }}-images.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload rendered-manifest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: multus-${{ env.MULTUS_CHART_VERSION }}-rendered-manifest
+          path: |
+            bundle/multus-crd-rendered.yaml
+            bundle/multus-rendered.yaml
+            bundle/multus-all-rendered.yaml
+            bundle/values-k3s.yaml
+            bundle/images.txt
+            bundle/README.txt
+            bundle/charts/*.tgz
+          if-no-files-found: error
+          retention-days: 30
