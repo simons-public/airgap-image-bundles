@@ -1,0 +1,136 @@
+name: Build KubeVirt Manager UI air-gap bundle
+
+on:
+  workflow_dispatch:
+    inputs:
+      architecture:
+        description: Target Linux architecture for image archives
+        required: true
+        default: amd64
+        type: choice
+        options: [amd64, arm64]
+
+permissions:
+  contents: read
+
+env:
+  MANAGER_REPOSITORY: kubevirt-manager/kubevirt-manager
+  YQ_VERSION: "v4.45.1"
+  CRANE_VERSION: "v0.20.3"
+
+jobs:
+  bundle:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install pinned yq and crane
+        shell: bash
+        run: |
+          set -euo pipefail
+          workdir="${RUNNER_TEMP}/tools"
+          mkdir -p "$workdir" "$HOME/.local/bin"
+          curl --fail --location --show-error --silent \
+            "https://github.com/mikefarah/yq/releases/download/${YQ_VERSION}/yq_linux_amd64" \
+            -o "$HOME/.local/bin/yq"
+          chmod 0755 "$HOME/.local/bin/yq"
+          curl --fail --location --show-error --silent \
+            "https://github.com/google/go-containerregistry/releases/download/${CRANE_VERSION}/go-containerregistry_Linux_x86_64.tar.gz" \
+            -o "$workdir/crane.tar.gz"
+          tar -xzf "$workdir/crane.tar.gz" -C "$workdir"
+          install -m 0755 "$workdir/crane" "$HOME/.local/bin/crane"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Download the latest stable Manager manifest
+        id: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p bundle/images
+          version="$(gh api "repos/${MANAGER_REPOSITORY}/releases/latest" --jq '.tag_name')"
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+          # Fetch the tagged source, not the mutable default branch. The project publishes
+          # its basic deployment as one bundled YAML file; require exactly one such file.
+          git clone --depth 1 --branch "$version" \
+            "https://github.com/${MANAGER_REPOSITORY}.git" source
+          mapfile -t manifests < <(find source -type f \( -name 'bundled*.yaml' -o -name 'bundled*.yml' \) | sort)
+          if [ "${#manifests[@]}" -ne 1 ]; then
+            printf 'Expected exactly one bundled manifest; found %s:\n' "${#manifests[@]}" >&2
+            printf '%s\n' "${manifests[@]}" >&2
+            exit 1
+          fi
+          cp "${manifests[0]}" bundle/kubevirt-manager-bundled.yaml
+
+      - name: Extract image bill of materials
+        shell: bash
+        run: |
+          set -euo pipefail
+          yq -N -r '.. | select(type == "!!map" and has("image")) | .image | select(type == "!!str")' \
+            bundle/kubevirt-manager-bundled.yaml \
+            | grep -E '^[^[:space:]]+/[^[:space:]]+$' \
+            | sort -u | tee bundle/images.txt
+          test -s bundle/images.txt
+          if grep -qvxE '[^[:space:]]+/[^[:space:]]+' bundle/images.txt; then
+            echo 'images.txt contains an invalid image reference:' >&2
+            grep -nvxE '[^[:space:]]+/[^[:space:]]+' bundle/images.txt >&2
+            exit 1
+          fi
+          printf 'KubeVirt Manager release: %s\nTarget architecture: %s\n' \
+            '${{ steps.release.outputs.version }}' '${{ inputs.architecture }}' > bundle/README.txt
+          printf '\nRendered image references:\n' >> bundle/README.txt
+          cat bundle/images.txt >> bundle/README.txt
+
+      - name: Pull rendered images into portable Docker archives
+        shell: bash
+        env:
+          TARGET_ARCH: ${{ inputs.architecture }}
+        run: |
+          set -euo pipefail
+          while IFS= read -r image; do
+            safe_name="$(printf '%s' "$image" | sed 's#[/:@]#_#g')"
+            echo "Pulling ${image} for linux/${TARGET_ARCH}"
+            crane pull --platform="linux/${TARGET_ARCH}" "$image" "bundle/images/${safe_name}.tar"
+          done < bundle/images.txt
+          sha256sum bundle/images/*.tar > bundle/images/SHA256SUMS
+          tar -C bundle -czf "kubevirt-manager-${{ steps.release.outputs.version }}-linux-${TARGET_ARCH}-images.tar.gz" images
+          sha256sum "kubevirt-manager-${{ steps.release.outputs.version }}-linux-${TARGET_ARCH}-images.tar.gz" \
+            > "kubevirt-manager-${{ steps.release.outputs.version }}-linux-${TARGET_ARCH}-images.tar.gz.sha256"
+
+      - name: Verify archive and manifest contents
+        shell: bash
+        env:
+          TARGET_ARCH: ${{ inputs.architecture }}
+        run: |
+          set -euo pipefail
+          archive="kubevirt-manager-${{ steps.release.outputs.version }}-linux-${TARGET_ARCH}-images.tar.gz"
+          tar -tzf "$archive" > bundle/archive-contents.txt
+          grep -qx 'images/SHA256SUMS' bundle/archive-contents.txt
+          grep -Eq '^images/.*\.tar$' bundle/archive-contents.txt
+          test -s bundle/kubevirt-manager-bundled.yaml
+          test -s bundle/images.txt
+
+      - name: Upload image bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kubevirt-manager-${{ steps.release.outputs.version }}-linux-${{ inputs.architecture }}-images
+          path: |
+            kubevirt-manager-${{ steps.release.outputs.version }}-linux-${{ inputs.architecture }}-images.tar.gz
+            kubevirt-manager-${{ steps.release.outputs.version }}-linux-${{ inputs.architecture }}-images.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload manifest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kubevirt-manager-${{ steps.release.outputs.version }}-manifest
+          path: |
+            bundle/kubevirt-manager-bundled.yaml
+            bundle/images.txt
+            bundle/README.txt
+          if-no-files-found: error
+          retention-days: 30
