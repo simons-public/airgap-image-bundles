@@ -1,0 +1,183 @@
+name: Build Cilium air-gap bundle
+
+on:
+  workflow_dispatch:
+    inputs:
+      architecture:
+        description: Target Linux architecture for the image archives
+        required: true
+        default: amd64
+        type: choice
+        options:
+          - amd64
+          - arm64
+  push:
+    paths:
+      - .github/workflows/cilium-airgap-bundle.yml
+
+permissions:
+  contents: read
+
+# Produces an architecture-specific bundle for Cilium 1.20.5. The bundle contains
+# a Docker archive for each image referenced by the rendered Helm manifest.
+env:
+  CILIUM_VERSION: "1.20.5"
+  HELM_VERSION: "v3.17.3"
+  YQ_VERSION: "v4.45.1"
+  CRANE_VERSION: "v0.20.3"
+
+jobs:
+  bundle:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install pinned Helm, yq, and crane
+        shell: bash
+        run: |
+          set -euo pipefail
+          workdir="${RUNNER_TEMP}/tools"
+          mkdir -p "$workdir"
+
+          curl --fail --location --show-error --silent \
+            "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz" \
+            -o "$workdir/helm.tar.gz"
+          tar -xzf "$workdir/helm.tar.gz" -C "$workdir"
+          install -m 0755 "$workdir/linux-amd64/helm" "$HOME/.local/bin/helm"
+
+          curl --fail --location --show-error --silent \
+            "https://github.com/mikefarah/yq/releases/download/${YQ_VERSION}/yq_linux_amd64" \
+            -o "$HOME/.local/bin/yq"
+          chmod 0755 "$HOME/.local/bin/yq"
+
+          curl --fail --location --show-error --silent \
+            "https://github.com/google/go-containerregistry/releases/download/${CRANE_VERSION}/go-containerregistry_Linux_x86_64.tar.gz" \
+            -o "$workdir/crane.tar.gz"
+          tar -xzf "$workdir/crane.tar.gz" -C "$workdir"
+          install -m 0755 "$workdir/crane" "$HOME/.local/bin/crane"
+
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Write Helm values for K3s, LB IPAM, and L2 announcements
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p bundle/images
+          cat > bundle/values-airgap.yaml <<'EOF'
+          # K3s default Pod CIDR. Change only if K3s is configured differently.
+          ipam:
+            mode: cluster-pool
+            operator:
+              clusterPoolIPv4PodCIDRList:
+                - "10.42.0.0/16"
+
+          image:
+            pullPolicy: IfNotPresent
+
+          # Required for Cilium L2 announcements.
+          kubeProxyReplacement: true
+
+          l2announcements:
+            enabled: true
+
+          # Required only when Kubernetes Service spec.externalIPs is used.
+          externalIPs:
+            enabled: true
+
+          # Set to the LAN-facing interface(s) where VIPs will be announced.
+          # Replace eth0 if the target nodes use a different interface.
+          devices: "eth0"
+
+          # Keep optional components disabled to minimize the image bundle.
+          hubble:
+            enabled: false
+          envoy:
+            enabled: false
+          clustermesh:
+            useAPIServer: false
+          EOF
+
+      - name: Pull chart and render the exact deployment manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          helm pull oci://quay.io/cilium/charts/cilium \
+            --version "$CILIUM_VERSION" \
+            --destination bundle
+
+          helm template cilium "bundle/cilium-${CILIUM_VERSION}.tgz" \
+            --namespace kube-system \
+            --include-crds \
+            -f bundle/values-airgap.yaml \
+            > bundle/cilium-rendered.yaml
+
+      - name: Extract the image bill of materials
+        shell: bash
+        run: |
+          set -euo pipefail
+          yq -r '.. | select(type == "!!map" and has("image")) | .image | select(type == "!!str")' \
+            bundle/cilium-rendered.yaml \
+            | sort -u \
+            | tee bundle/images.txt
+
+          test -s bundle/images.txt
+          printf 'Cilium version: %s\nTarget architecture: %s\n' \
+            "$CILIUM_VERSION" "${{ inputs.architecture || 'amd64' }}" \
+            > bundle/README.txt
+          printf '\nRendered image references:\n' >> bundle/README.txt
+          cat bundle/images.txt >> bundle/README.txt
+
+      - name: Pull every rendered image into a portable Docker archive
+        shell: bash
+        env:
+          TARGET_ARCH: ${{ inputs.architecture || 'amd64' }}
+        run: |
+          set -euo pipefail
+          while IFS= read -r image; do
+            safe_name="$(printf '%s' "$image" | sed 's#[/:@]#_#g')"
+            echo "Pulling ${image} for linux/${TARGET_ARCH}"
+            crane pull --platform="linux/${TARGET_ARCH}" \
+              "$image" "bundle/images/${safe_name}.tar"
+          done < bundle/images.txt
+
+          sha256sum bundle/images/*.tar > bundle/images/SHA256SUMS
+          tar -C bundle -czf "cilium-${CILIUM_VERSION}-linux-${TARGET_ARCH}-images.tar.gz" images
+          sha256sum "cilium-${CILIUM_VERSION}-linux-${TARGET_ARCH}-images.tar.gz" \
+            > "cilium-${CILIUM_VERSION}-linux-${TARGET_ARCH}-images.tar.gz.sha256"
+
+      - name: Verify archive and manifest contents
+        shell: bash
+        env:
+          TARGET_ARCH: ${{ inputs.architecture || 'amd64' }}
+        run: |
+          set -euo pipefail
+          archive="cilium-${CILIUM_VERSION}-linux-${TARGET_ARCH}-images.tar.gz"
+          tar -tzf "$archive" | grep -qx 'images/SHA256SUMS'
+          tar -tzf "$archive" | grep -q '^images/.*\.tar$'
+          test -s bundle/cilium-rendered.yaml
+          test -s bundle/values-airgap.yaml
+          test -s bundle/images.txt
+
+      - name: Upload image bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cilium-${{ env.CILIUM_VERSION }}-linux-${{ inputs.architecture || 'amd64' }}-images
+          path: |
+            cilium-${{ env.CILIUM_VERSION }}-linux-${{ inputs.architecture || 'amd64' }}-images.tar.gz
+            cilium-${{ env.CILIUM_VERSION }}-linux-${{ inputs.architecture || 'amd64' }}-images.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload rendered-manifest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cilium-${{ env.CILIUM_VERSION }}-rendered-manifest
+          path: |
+            bundle/cilium-rendered.yaml
+            bundle/values-airgap.yaml
+            bundle/images.txt
+            bundle/README.txt
+            bundle/cilium-${{ env.CILIUM_VERSION }}.tgz
+          if-no-files-found: error
+          retention-days: 30
