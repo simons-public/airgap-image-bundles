@@ -1,0 +1,136 @@
+name: Build Skyhook Radar air-gap bundle
+
+on:
+  workflow_dispatch:
+    inputs:
+      architecture:
+        description: Target Linux architecture for the image archive
+        required: true
+        default: amd64
+        type: choice
+        options: [amd64, arm64]
+
+permissions:
+  contents: read
+
+env:
+  RADAR_CHART_VERSION: "1.22.1"
+  HELM_VERSION: "v3.17.3"
+  YQ_VERSION: "v4.45.1"
+  CRANE_VERSION: "v0.20.3"
+
+jobs:
+  bundle:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install pinned Helm, yq, and crane
+        shell: bash
+        run: |
+          set -euo pipefail
+          workdir="${RUNNER_TEMP}/tools"
+          mkdir -p "$workdir" "$HOME/.local/bin"
+          curl --fail --location --show-error --silent \
+            "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz" -o "$workdir/helm.tar.gz"
+          tar -xzf "$workdir/helm.tar.gz" -C "$workdir"
+          install -m 0755 "$workdir/linux-amd64/helm" "$HOME/.local/bin/helm"
+          curl --fail --location --show-error --silent \
+            "https://github.com/mikefarah/yq/releases/download/${YQ_VERSION}/yq_linux_amd64" -o "$HOME/.local/bin/yq"
+          chmod 0755 "$HOME/.local/bin/yq"
+          curl --fail --location --show-error --silent \
+            "https://github.com/google/go-containerregistry/releases/download/${CRANE_VERSION}/go-containerregistry_Linux_x86_64.tar.gz" -o "$workdir/crane.tar.gz"
+          tar -xzf "$workdir/crane.tar.gz" -C "$workdir"
+          install -m 0755 "$workdir/crane" "$HOME/.local/bin/crane"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Pull Radar chart and render manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p bundle/images
+          helm pull oci://ghcr.io/skyhook-io/charts/radar \
+            --version "$RADAR_CHART_VERSION" --destination bundle
+
+          # This bundle uses the chart defaults solely to identify its images.
+          # Review RBAC and authentication values before deploying the rendered manifest.
+          cat > bundle/values-airgap.yaml <<'EOF'
+          image:
+            pullPolicy: IfNotPresent
+          EOF
+
+          helm template radar "bundle/radar-${RADAR_CHART_VERSION}.tgz" \
+            --namespace radar --create-namespace \
+            -f bundle/values-airgap.yaml > bundle/radar-rendered.yaml
+
+      - name: Extract rendered image bill of materials
+        shell: bash
+        run: |
+          set -euo pipefail
+          yq -N -r '.. | select(type == "!!map" and has("image")) | .image | select(type == "!!str")' \
+            bundle/radar-rendered.yaml \
+            | grep -E '^[^[:space:]]+/[^[:space:]]+$' \
+            | sort -u | tee bundle/images.txt
+          test -s bundle/images.txt
+          if grep -qvxE '[^[:space:]]+/[^[:space:]]+' bundle/images.txt; then
+            echo 'images.txt contains an invalid image reference:' >&2
+            grep -nvxE '[^[:space:]]+/[^[:space:]]+' bundle/images.txt >&2
+            exit 1
+          fi
+          printf 'Radar chart version: %s\nTarget architecture: %s\n' \
+            "$RADAR_CHART_VERSION" "${{ inputs.architecture }}" > bundle/README.txt
+          printf '\nRendered image references:\n' >> bundle/README.txt
+          cat bundle/images.txt >> bundle/README.txt
+
+      - name: Pull rendered images into portable Docker archives
+        shell: bash
+        env:
+          TARGET_ARCH: ${{ inputs.architecture }}
+        run: |
+          set -euo pipefail
+          while IFS= read -r image; do
+            safe_name="$(printf '%s' "$image" | sed 's#[/:@]#_#g')"
+            echo "Pulling ${image} for linux/${TARGET_ARCH}"
+            crane pull --platform="linux/${TARGET_ARCH}" "$image" "bundle/images/${safe_name}.tar"
+          done < bundle/images.txt
+          sha256sum bundle/images/*.tar > bundle/images/SHA256SUMS
+          tar -C bundle -czf "radar-${RADAR_CHART_VERSION}-linux-${TARGET_ARCH}-images.tar.gz" images
+          sha256sum "radar-${RADAR_CHART_VERSION}-linux-${TARGET_ARCH}-images.tar.gz" \
+            > "radar-${RADAR_CHART_VERSION}-linux-${TARGET_ARCH}-images.tar.gz.sha256"
+
+      - name: Verify archive and manifest contents
+        shell: bash
+        env:
+          TARGET_ARCH: ${{ inputs.architecture }}
+        run: |
+          set -euo pipefail
+          archive="radar-${RADAR_CHART_VERSION}-linux-${TARGET_ARCH}-images.tar.gz"
+          tar -tzf "$archive" > bundle/archive-contents.txt
+          grep -qx 'images/SHA256SUMS' bundle/archive-contents.txt
+          grep -Eq '^images/.*\.tar$' bundle/archive-contents.txt
+          test -s bundle/radar-rendered.yaml
+          test -s bundle/images.txt
+
+      - name: Upload image bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: radar-${{ env.RADAR_CHART_VERSION }}-linux-${{ inputs.architecture }}-images
+          path: |
+            radar-${{ env.RADAR_CHART_VERSION }}-linux-${{ inputs.architecture }}-images.tar.gz
+            radar-${{ env.RADAR_CHART_VERSION }}-linux-${{ inputs.architecture }}-images.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload rendered-manifest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: radar-${{ env.RADAR_CHART_VERSION }}-rendered-manifest
+          path: |
+            bundle/radar-rendered.yaml
+            bundle/values-airgap.yaml
+            bundle/images.txt
+            bundle/README.txt
+            bundle/radar-${{ env.RADAR_CHART_VERSION }}.tgz
+          if-no-files-found: error
+          retention-days: 30
