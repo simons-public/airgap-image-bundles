@@ -82,15 +82,25 @@ jobs:
           externalIPs:
             enabled: true
 
-          # Set to the LAN-facing interface(s) where VIPs will be announced.
-          # Replace eth0 if the target nodes use a different interface.
-          devices: "eth0"
+          # Bond carrying node and service-VIP traffic. This must match the
+          # interface selected in the CiliumL2AnnouncementPolicy.
+          devices: "nm-bond"
 
-          # Keep optional components disabled to minimize the image bundle.
+          # Enable node-level flow visibility, centralized Relay, and the UI.
+          # TCP/4244 must be permitted between all Cilium nodes for Relay.
           hubble:
-            enabled: false
+            enabled: true
+            relay:
+              enabled: true
+            ui:
+              enabled: true
+
+          # Not required for CNI, LB IPAM, L2 announcements, or Hubble.
           envoy:
             enabled: false
+
+          # Keep disabled for this single cluster. Enable and configure this only
+          # when connecting multiple clusters with unique non-overlapping CIDRs.
           clustermesh:
             useAPIServer: false
           EOF
@@ -113,12 +123,20 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          yq -r '.. | select(type == "!!map" and has("image")) | .image | select(type == "!!str")' \
+          # -N suppresses YAML document separators. The grep is a second guard so
+          # only registry-qualified image references are handed to crane.
+          yq -N -r '.. | select(type == "!!map" and has("image")) | .image | select(type == "!!str")' \
             bundle/cilium-rendered.yaml \
+            | grep -E '^[^[:space:]]+/[^[:space:]]+$' \
             | sort -u \
             | tee bundle/images.txt
 
           test -s bundle/images.txt
+          if grep -qvxE '[^[:space:]]+/[^[:space:]]+' bundle/images.txt; then
+            echo "images.txt contains an invalid image reference:" >&2
+            grep -nvxE '[^[:space:]]+/[^[:space:]]+' bundle/images.txt >&2
+            exit 1
+          fi
           printf 'Cilium version: %s\nTarget architecture: %s\n' \
             "$CILIUM_VERSION" "${{ inputs.architecture || 'amd64' }}" \
             > bundle/README.txt
