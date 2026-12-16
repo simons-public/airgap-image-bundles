@@ -95,12 +95,11 @@ jobs:
             exit 1
           fi
           printf 'Rook version: %s\nTarget architecture: %s\n' "$ROOK_VERSION" "${{ inputs.architecture }}" > bundle/README.txt
-          cat >> bundle/README.txt <<'EOF'
-
-This bundle covers the rendered rook-ceph operator, rook-ceph-cluster, and Ceph-CSI Drivers charts.
-The Ceph-CSI Drivers values file was obtained from the matching Rook release. Review every
-Ceph version, OSD-device, host-path, RBAC, resource, monitoring, and CSI setting before deployment.
-EOF
+          printf '%s\n' \
+            'This bundle covers the rendered rook-ceph operator, rook-ceph-cluster, and Ceph-CSI Drivers charts.' \
+            'The Ceph-CSI Drivers values file was obtained from the matching Rook release. Review every' \
+            'Ceph version, OSD-device, host-path, RBAC, resource, monitoring, and CSI setting before deployment.' \
+            >> bundle/README.txt
           printf '\nRendered image references:\n' >> bundle/README.txt
           cat bundle/images.txt >> bundle/README.txt
 
